@@ -468,28 +468,44 @@ std::string Parser::TokenToStringId(int t) const {
   return t == kTokenIdentifier ? attribute_ : TokenToString(t);
 }
 
+const char* Parser::LookAhead(size_t count) const {
+  // Public parse entry points accept NUL-terminated text and can consume one
+  // value from a larger input. Stop at the terminator without scanning the
+  // remainder of the input.
+  const char* next = cursor_;
+  while (count != 0 && *next != '\0') {
+    ++next;
+    --count;
+  }
+  return next;
+}
+
+char Parser::Peek(size_t lookahead) const { return *LookAhead(lookahead); }
+
+void Parser::Advance(size_t count) { cursor_ = LookAhead(count); }
+
 // Parses exactly nibbles worth of hex digits into a number, or error.
 CheckedError Parser::ParseHexNum(int nibbles, uint64_t* val) {
   FLATBUFFERS_ASSERT(nibbles > 0);
   for (int i = 0; i < nibbles; i++)
-    if (!is_xdigit(cursor_[i]))
+    if (!is_xdigit(Peek(static_cast<size_t>(i))))
       return Error("escape code must be followed by " + NumToString(nibbles) +
                    " hex digits");
-  std::string target(cursor_, cursor_ + nibbles);
+  std::string target(cursor_, static_cast<size_t>(nibbles));
   *val = StringToUInt(target.c_str(), 16);
-  cursor_ += nibbles;
+  Advance(static_cast<size_t>(nibbles));
   return NoError();
 }
 
 CheckedError Parser::SkipByteOrderMark() {
-  if (static_cast<unsigned char>(*cursor_) != 0xef) return NoError();
-  cursor_++;
-  if (static_cast<unsigned char>(*cursor_) != 0xbb)
+  if (static_cast<unsigned char>(Peek()) != 0xef) return NoError();
+  Advance();
+  if (static_cast<unsigned char>(Peek()) != 0xbb)
     return Error("invalid utf-8 byte order mark");
-  cursor_++;
-  if (static_cast<unsigned char>(*cursor_) != 0xbf)
+  Advance();
+  if (static_cast<unsigned char>(Peek()) != 0xbf)
     return Error("invalid utf-8 byte order mark");
-  cursor_++;
+  Advance();
   return NoError();
 }
 
@@ -500,11 +516,12 @@ CheckedError Parser::Next() {
   attribute_.clear();
   attr_is_trivial_ascii_string_ = true;
   for (;;) {
-    char c = *cursor_++;
+    const char* token_start = cursor_;
+    char c = Peek();
+    Advance();
     token_ = c;
     switch (c) {
       case '\0':
-        cursor_--;
         token_ = kTokenEof;
         return NoError();
       case ' ':
@@ -532,62 +549,63 @@ CheckedError Parser::Next() {
       case '\'': {
         int unicode_high_surrogate = -1;
 
-        while (*cursor_ != c) {
-          if (*cursor_ < ' ' && static_cast<signed char>(*cursor_) >= 0)
+        for (char next = Peek(); next != c; next = Peek()) {
+          if (next < ' ' && static_cast<signed char>(next) >= 0)
             return Error("illegal character in string constant");
-          if (*cursor_ == '\\') {
+          if (next == '\\') {
             attr_is_trivial_ascii_string_ = false;  // has escape sequence
-            cursor_++;
-            if (unicode_high_surrogate != -1 && *cursor_ != 'u') {
+            Advance();
+            const char escape = Peek();
+            if (unicode_high_surrogate != -1 && escape != 'u') {
               return Error(
                   "illegal Unicode sequence (unpaired high surrogate)");
             }
-            switch (*cursor_) {
+            switch (escape) {
               case 'n':
                 attribute_ += '\n';
-                cursor_++;
+                Advance();
                 break;
               case 't':
                 attribute_ += '\t';
-                cursor_++;
+                Advance();
                 break;
               case 'r':
                 attribute_ += '\r';
-                cursor_++;
+                Advance();
                 break;
               case 'b':
                 attribute_ += '\b';
-                cursor_++;
+                Advance();
                 break;
               case 'f':
                 attribute_ += '\f';
-                cursor_++;
+                Advance();
                 break;
               case '\"':
                 attribute_ += '\"';
-                cursor_++;
+                Advance();
                 break;
               case '\'':
                 attribute_ += '\'';
-                cursor_++;
+                Advance();
                 break;
               case '\\':
                 attribute_ += '\\';
-                cursor_++;
+                Advance();
                 break;
               case '/':
                 attribute_ += '/';
-                cursor_++;
+                Advance();
                 break;
               case 'x': {  // Not in the JSON standard
-                cursor_++;
+                Advance();
                 uint64_t val;
                 ECHECK(ParseHexNum(2, &val));
                 attribute_ += static_cast<char>(val);
                 break;
               }
               case 'u': {
-                cursor_++;
+                Advance();
                 uint64_t val;
                 ECHECK(ParseHexNum(4, &val));
                 if (val >= 0xD800 && val <= 0xDBFF) {
@@ -627,15 +645,16 @@ CheckedError Parser::Next() {
             }
             // reset if non-printable
             attr_is_trivial_ascii_string_ &=
-                check_ascii_range(*cursor_, ' ', '~');
+                check_ascii_range(next, ' ', '~');
 
-            attribute_ += *cursor_++;
+            attribute_ += next;
+            Advance();
           }
         }
         if (unicode_high_surrogate != -1) {
           return Error("illegal Unicode sequence (unpaired high surrogate)");
         }
-        cursor_++;
+        Advance();
         if (!attr_is_trivial_ascii_string_ && !opts.allow_non_utf8 &&
             !ValidateUTF8(attribute_)) {
           return Error("illegal UTF-8 sequence");
@@ -644,34 +663,39 @@ CheckedError Parser::Next() {
         return NoError();
       }
       case '/':
-        if (*cursor_ == '/') {
-          const char* start = ++cursor_;
-          while (*cursor_ && *cursor_ != '\n' && *cursor_ != '\r') cursor_++;
-          if (*start == '/') {  // documentation comment
+        if (Peek() == '/') {
+          Advance();
+          const bool is_doc_comment = Peek() == '/';
+          if (is_doc_comment) Advance();
+          const char* start = cursor_;
+          for (char next = Peek(); next && next != '\n' && next != '\r';
+               next = Peek()) {
+            Advance();
+          }
+          if (is_doc_comment) {
             if (!seen_newline)
               return Error(
                   "a documentation comment should be on a line on its own");
-            doc_comment_.push_back(std::string(start + 1, cursor_));
+            doc_comment_.emplace_back(start, cursor_);
           }
           break;
-        } else if (*cursor_ == '*') {
-          cursor_++;
+        } else if (Peek() == '*') {
+          Advance();
           // TODO: make nested.
-          while (*cursor_ != '*' || cursor_[1] != '/') {
-            if (*cursor_ == '\n') MarkNewLine();
-            if (!*cursor_) return Error("end of file in comment");
-            cursor_++;
+          while (Peek() != '*' || Peek(1) != '/') {
+            if (Peek() == '\n') MarkNewLine();
+            if (!Peek()) return Error("end of file in comment");
+            Advance();
           }
-          cursor_ += 2;
+          Advance(2);
           break;
         }
         FLATBUFFERS_FALLTHROUGH();  // else fall thru
       default:
         if (IsIdentifierStart(c)) {
           // Collect all chars of an identifier:
-          const char* start = cursor_ - 1;
-          while (IsIdentifierStart(*cursor_) || is_digit(*cursor_)) cursor_++;
-          attribute_.append(start, cursor_);
+          while (IsIdentifierStart(Peek()) || is_digit(Peek())) Advance();
+          attribute_.append(token_start, cursor_);
           token_ = kTokenIdentifier;
           return NoError();
         }
@@ -679,15 +703,17 @@ CheckedError Parser::Next() {
         const auto has_sign = (c == '+') || (c == '-');
         if (has_sign) {
           // Check for +/-inf which is considered a float constant.
-          if (strncmp(cursor_, "inf", 3) == 0 &&
-              !(IsIdentifierStart(cursor_[3]) || is_digit(cursor_[3]))) {
-            attribute_.assign(cursor_ - 1, cursor_ + 3);
-            token_ = kTokenFloatConstant;
-            cursor_ += 3;
-            return NoError();
+          if (Peek() == 'i' && Peek(1) == 'n' && Peek(2) == 'f') {
+            const char suffix = Peek(3);
+            if (!IsIdentifierStart(suffix) && !is_digit(suffix)) {
+              Advance(3);
+              attribute_.assign(token_start, cursor_);
+              token_ = kTokenFloatConstant;
+              return NoError();
+            }
           }
 
-          if (IsIdentifierStart(*cursor_)) {
+          if (IsIdentifierStart(Peek())) {
             // '-'/'+' and following identifier - it could be a predefined
             // constant. Return the sign in token_, see ParseSingleValue.
             return NoError();
@@ -696,40 +722,46 @@ CheckedError Parser::Next() {
 
         auto dot_lvl =
             (c == '.') ? 0 : 1;  // dot_lvl==0 <=> exactly one '.' seen
-        if (!dot_lvl && !is_digit(*cursor_)) return NoError();  // enum?
+        if (!dot_lvl && !is_digit(Peek())) return NoError();  // enum?
         // Parser accepts hexadecimal-floating-literal (see C++ 5.13.4).
         if (is_digit(c) || has_sign || !dot_lvl) {
-          const auto start = cursor_ - 1;
-          auto start_digits = !is_digit(c) ? cursor_ : cursor_ - 1;
-          if (!is_digit(c) && is_digit(*cursor_)) {
+          const auto start = token_start;
+          auto start_digits = is_digit(c) ? start : cursor_;
+          if (!is_digit(c) && is_digit(Peek())) {
             start_digits = cursor_;  // see digit in cursor_ position
-            c = *cursor_++;
+            c = Peek();
+            Advance();
           }
           // hex-float can't begind with '.'
-          auto use_hex = dot_lvl && (c == '0') && is_alpha_char(*cursor_, 'X');
-          if (use_hex) start_digits = ++cursor_;  // '0x' is the prefix, skip it
+          auto use_hex = dot_lvl && (c == '0') && is_alpha_char(Peek(), 'X');
+          if (use_hex) {
+            Advance();  // Skip the 'x' in the '0x' prefix.
+            start_digits = cursor_;
+          }
           // Read an integer number or mantisa of float-point number.
           do {
             if (use_hex) {
-              while (is_xdigit(*cursor_)) cursor_++;
+              while (is_xdigit(Peek())) Advance();
             } else {
-              while (is_digit(*cursor_)) cursor_++;
+              while (is_digit(Peek())) Advance();
             }
-          } while ((*cursor_ == '.') && (++cursor_) && (--dot_lvl >= 0));
+            if (Peek() != '.') break;
+            Advance();
+          } while (--dot_lvl >= 0);
           // Exponent of float-point number.
           if ((dot_lvl >= 0) && (cursor_ > start_digits)) {
             // The exponent suffix of hexadecimal float number is mandatory.
             if (use_hex && !dot_lvl) start_digits = cursor_;
-            if ((use_hex && is_alpha_char(*cursor_, 'P')) ||
-                is_alpha_char(*cursor_, 'E')) {
+            if ((use_hex && is_alpha_char(Peek(), 'P')) ||
+                is_alpha_char(Peek(), 'E')) {
               dot_lvl = 0;  // Emulate dot to signal about float-point number.
-              cursor_++;
-              if (*cursor_ == '+' || *cursor_ == '-') cursor_++;
+              Advance();
+              if (Peek() == '+' || Peek() == '-') Advance();
               start_digits = cursor_;  // the exponent-part has to have digits
               // Exponent is decimal integer number
-              while (is_digit(*cursor_)) cursor_++;
-              if (*cursor_ == '.') {
-                cursor_++;  // If see a dot treat it as part of invalid number.
+              while (is_digit(Peek())) Advance();
+              if (Peek() == '.') {
+                Advance();  // If see a dot treat it as part of invalid number.
                 dot_lvl = -1;  // Fall thru to Error().
               }
             }

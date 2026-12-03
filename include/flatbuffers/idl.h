@@ -1120,6 +1120,9 @@ class Parser : public ParserState {
   FLATBUFFERS_CHECKED_ERROR ParseHexNum(int nibbles, uint64_t* val);
   FLATBUFFERS_CHECKED_ERROR Next();
   FLATBUFFERS_CHECKED_ERROR SkipByteOrderMark();
+  const char* LookAhead(size_t count) const;
+  char Peek(size_t lookahead = 0) const;
+  void Advance(size_t count = 1);
   bool Is(int t) const;
   bool IsIdent(const char* id) const;
   FLATBUFFERS_CHECKED_ERROR Expect(int t);

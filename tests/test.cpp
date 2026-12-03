@@ -1596,6 +1596,30 @@ void NativeInlineTableVectorTest() {
   TEST_ASSERT(unpacked.t == test.t);
 }
 
+void LexerBoundariesTest() {
+  const char* schema =
+      "table Entry { name:string; number:double; } root_type Entry;";
+  flatbuffers::Parser parser;
+  TEST_ASSERT(parser.Parse(schema));
+  TEST_ASSERT(
+      parser.ParseJson("\xef\xbb\xbf" R"({name:"\u0041", number:+inf})"));
+
+  const struct {
+    const char* input;
+    const char* error;
+  } cases[] = {
+      {R"({name:"\x1)", "2 hex digits"},
+      {R"({name:"\u123)", "4 hex digits"},
+      {"/* comment *", "end of file in comment"},
+      {"\xef\xbb", "invalid utf-8 byte order mark"},
+      {"{number:1.2.3}", "invalid number"},
+  };
+  for (const auto& test : cases) {
+    TEST_ASSERT(!parser.ParseJson(test.input));
+    TEST_ASSERT(parser.error_.find(test.error) != std::string::npos);
+  }
+}
+
 // Guard against -Wunused-function on platforms without file tests.
 #ifndef FLATBUFFERS_NO_FILE_TESTS
 void DoNotRequireEofTest(const std::string& tests_data_path) {
@@ -1767,6 +1791,7 @@ int FlatBufferTests(const std::string& tests_data_path) {
   SizePrefixedTest();
 
   AlignmentTest();
+  LexerBoundariesTest();
 
 #ifndef FLATBUFFERS_NO_FILE_TESTS
   ParseAndGenerateTextTest(tests_data_path, false);
